@@ -1,10 +1,11 @@
 //! The layer and the service it wraps around a handler.
 
+use crate::challenge::Challenge;
 use crate::gate::{Gate, PeerAddr};
 use agentvetted_inspect::claim::ClaimChecker;
 use agentvetted_inspect::request::{RequestVerifier, head_of};
-use agentvetted_policy::Policy;
-use http::{Extensions, HeaderMap, Request, Response, StatusCode};
+use agentvetted_policy::{Policy, Verdict, reason};
+use http::{Extensions, HeaderMap, HeaderName, Request, Response, StatusCode};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -17,6 +18,7 @@ use tower_service::Service;
 #[derive(Clone)]
 pub struct AgentVettedLayer {
     gate: Gate,
+    challenge: Challenge,
 }
 
 impl AgentVettedLayer {
@@ -26,7 +28,16 @@ impl AgentVettedLayer {
     pub fn new(verifier: RequestVerifier, policy: Policy) -> Self {
         Self {
             gate: Gate::new(verifier, policy),
+            challenge: Challenge::default(),
         }
+    }
+
+    /// Ask for other components in the `Accept-Signature` header of a 403
+    /// sent because a signature is required.
+    #[must_use]
+    pub fn with_challenge(mut self, challenge: Challenge) -> Self {
+        self.challenge = challenge;
+        self
     }
 
     /// Also check unsigned requests' `User-Agent` claims with `checker`,
@@ -52,6 +63,7 @@ impl<S> Layer<S> for AgentVettedLayer {
         AgentVetted {
             inner,
             gate: self.gate.clone(),
+            challenge: self.challenge.clone(),
         }
     }
 }
@@ -61,6 +73,7 @@ impl<S> Layer<S> for AgentVettedLayer {
 pub struct AgentVetted<S> {
     inner: S,
     gate: Gate,
+    challenge: Challenge,
 }
 
 type Boxed<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
@@ -84,12 +97,13 @@ where
         let ready = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, ready);
         let gate = self.gate.clone();
+        let challenge = self.challenge.clone();
         let head = head_of(&req);
         let peer = gate.peer_of(&req);
         Box::pin(async move {
             let verdict = gate.judge(head, peer).await;
             if !verdict.proceeds() {
-                return Ok(forbidden());
+                return Ok(forbidden(&verdict, &challenge));
             }
             req.extensions_mut().insert(verdict);
             inner.call(req).await
@@ -97,8 +111,13 @@ where
     }
 }
 
-fn forbidden<R: Default>() -> Response<R> {
+/// A 403, with `Accept-Signature` when a signature would have let it in.
+fn forbidden<R: Default>(verdict: &Verdict, challenge: &Challenge) -> Response<R> {
     let mut res = Response::new(R::default());
     *res.status_mut() = StatusCode::FORBIDDEN;
+    if verdict.reason == reason::SIGNED_REQUEST_REQUIRED {
+        let name = HeaderName::from_static("accept-signature");
+        res.headers_mut().insert(name, challenge.header().clone());
+    }
     res
 }
