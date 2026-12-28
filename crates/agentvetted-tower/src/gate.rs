@@ -47,7 +47,8 @@ impl Gate {
     }
 
     /// Verify the signature; when it does not verify, check the
-    /// `User-Agent` claim too; then apply the policy.
+    /// `User-Agent` claim too; then apply the policy, with the route rules
+    /// for the request's method and path.
     pub(crate) async fn judge(&self, head: Request<()>, peer: Option<IpAddr>) -> Verdict {
         let now = OffsetDateTime::now_utc();
         let found = self.verifier.verify(&head, now).await;
@@ -64,6 +65,7 @@ impl Gate {
             evidence.push(claim.evidence);
             who.claimed = claim.agent;
         }
-        self.policy.judge_agent(who, evidence)
+        let (method, path) = (head.method().as_str(), head.uri().path());
+        self.policy.judge_route(method, path, who, evidence)
     }
 }
